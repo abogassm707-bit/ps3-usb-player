@@ -7,12 +7,18 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#ifdef HAVE_FFMPEG
 #include <libavformat/avformat.h>
 #include <libavcodec/avcodec.h>
 #include <libswscale/swscale.h>
 #include <libswresample/swresample.h>
 #include <libavutil/imgutils.h>
 #include <libavutil/opt.h>
+#endif
+#include <ctype.h>
+#include <strings.h>
+#include <math.h>
+#include <time.h>
 
 #define W 1280
 #define H 720
@@ -62,8 +68,8 @@ static int poll(void){SDL_Event e;btn=-1;while(SDL_PollEvent(&e)){if(e.type==SDL
   return 1;}
 
 /* ---------- background ---------- */
-static void bg(Uint32 t){for(int y=0;y<H;y+=6){int v=18+(int)(14*SDL_sin((y*0.01)+t*0.0008));SDL_SetRenderDrawColor(ren,6,v/2+8,v+22,255);SDL_Rect r={0,y,W,6};SDL_RenderFillRect(ren,&r);}
-  for(int i=0;i<6;i++){int x=(int)((t/20+i*260)%(W+200))-100;int y=300+(int)(80*SDL_sin(t*0.0006+i));SDL_SetRenderDrawColor(ren,60,120,200,30);SDL_Rect r={x,y,160,3};SDL_RenderFillRect(ren,&r);}}
+static void bg(Uint32 t){for(int y=0;y<H;y+=6){int v=18+(int)(14*sin((y*0.01)+t*0.0008));SDL_SetRenderDrawColor(ren,6,v/2+8,v+22,255);SDL_Rect r={0,y,W,6};SDL_RenderFillRect(ren,&r);}
+  for(int i=0;i<6;i++){int x=(int)((t/20+i*260)%(W+200))-100;int y=300+(int)(80*sin(t*0.0006+i));SDL_SetRenderDrawColor(ren,60,120,200,30);SDL_Rect r={x,y,160,3};SDL_RenderFillRect(ren,&r);}}
 static void thumb(File*f){ if(f->thumb||f->type!=1)return; SDL_Surface*s=IMG_Load(f->path); if(!s)return;
   SDL_Surface*sm=SDL_CreateRGBSurface(0,200,112,32,0xFF,0xFF00,0xFF0000,0xFF000000); SDL_BlitScaled(s,NULL,sm,NULL);
   f->thumb=SDL_CreateTextureFromSurface(ren,sm); SDL_FreeSurface(s); SDL_FreeSurface(sm);}
@@ -84,6 +90,7 @@ static void view_image(int *idx,int filt_n){
 
 /* ---------- video player ---------- */
 static void fmt_time(double s,char*o){int t=(int)s;sprintf(o,"%02d:%02d:%02d",t/3600,(t/60)%60,t%60);}
+#ifdef HAVE_FFMPEG
 static void play_video(const char*path,const char*name){
   AVFormatContext*fc=NULL; if(avformat_open_input(&fc,path,NULL,NULL)<0)return; avformat_find_stream_info(fc,NULL);
   int vs=-1,as=-1; for(unsigned i=0;i<fc->nb_streams;i++){int t=fc->streams[i]->codecpar->codec_type;if(t==AVMEDIA_TYPE_VIDEO&&vs<0)vs=i;if(t==AVMEDIA_TYPE_AUDIO&&as<0)as=i;}
@@ -124,6 +131,14 @@ static void play_video(const char*path,const char*name){
   if(adev)SDL_CloseAudioDevice(adev); if(tex)SDL_DestroyTexture(tex); av_frame_free(&fr);av_frame_free(&af);av_packet_free(&pk);
   if(swr)swr_free(&swr); if(ac)avcodec_free_context(&ac);
 out: avcodec_free_context(&vc); avformat_close_input(&fc);}
+#else
+static void play_video(const char*path,const char*name){
+  (void)path; Uint32 t0=SDL_GetTicks();
+  while(SDL_GetTicks()-t0<2500){ if(!poll())return; if(btn==B_CIR)return;
+    SDL_SetRenderDrawColor(ren,0,0,0,255);SDL_RenderClear(ren);SDL_Color c={255,220,120,255};
+    text(fb,"Video playback is not included in this build",W/2,H/2-40,c,1);text(fs,name,W/2,H/2+10,c,1);
+    SDL_RenderPresent(ren);SDL_Delay(16);} }
+#endif
 
 /* ---------- list / gallery screen ---------- */
 static void browser(int filt,const char*title){
@@ -169,7 +184,10 @@ int main(int argc,char**argv){
   for(int i=0;i<SDL_NumJoysticks();i++)SDL_JoystickOpen(i);
   const char*fp[]={"/dev_flash/data/font/SCE-PS3-SR-R-LATIN2.TTF","/dev_flash/data/font/SCE-PS3-RD-R-LATIN.TTF",NULL};
   for(int i=0;fp[i]&&!fb;i++){fb=TTF_OpenFont(fp[i],30);fs=TTF_OpenFont(fp[i],22);} if(!fb){return 1;}
-  av_register_all(); int sel=0;
+#ifdef HAVE_FFMPEG
+  av_register_all();
+#endif
+  int sel=0;
   for(;;){ if(!poll())break; if(btn==B_RIGHT&&sel<3)sel++; if(btn==B_LEFT&&sel>0)sel--;
     if(btn==B_CRO){ if(sel==0)browser(1,"Photos"); else if(sel==1)browser(2,"Videos"); else if(sel==2)browser(0,"All Files"); else settings(); }
     bg(SDL_GetTicks()); SDL_Color w={255,255,255,255},d={120,140,170,255}; text(fb,"USB Media Player",40,30,w,0);
