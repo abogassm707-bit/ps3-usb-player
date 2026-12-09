@@ -1,7 +1,9 @@
 name: Build PKG
+
 on:
   push:
   workflow_dispatch:
+
 jobs:
   build:
     runs-on: ubuntu-latest
@@ -12,48 +14,83 @@ jobs:
       PORTLIBS: /usr/local/ps3dev/portlibs/ppu
     steps:
       - uses: actions/checkout@v4
+
       - name: Libraries
         run: |
-          export PATH=$PATH:$PS3DEV/bin:$PS3DEV/ppu/bin:$PS3DEV/spu/bin
+          set -e
+          export PATH="$PATH:$PS3DEV/bin:$PS3DEV/ppu/bin:$PS3DEV/spu/bin:$PSL1GHT/host/bin"
+          UTIME_H="$PS3DEV/ppu/powerpc64-ps3-elf/include/sys/utime.h"
+          if [ -f "$UTIME_H" ] && ! grep -q "#include <sys/types.h>" "$UTIME_H"; then
+            sed -i '1i #include <sys/types.h>\n#include <time.h>' "$UTIME_H"
+          fi
+
           if [ ! -d "$PORTLIBS/include/SDL2" ]; then
             command -v git || (apt-get update && apt-get install -y git)
-            sed -i '1i #include <sys/types.h>\n#include <time.h>' $PS3DEV/ppu/powerpc64-ps3-elf/include/sys/utime.h
+            rm -rf /tmp/ps3libraries
             git clone --depth 1 https://github.com/ps3dev/ps3libraries.git /tmp/ps3libraries
-            cd /tmp/ps3libraries
-            mkdir -p build
-            cd build
+            mkdir -p /tmp/ps3libraries/build
+            cd /tmp/ps3libraries/build
             for s in ../depends/*.sh; do
-              if [ -f "$s" ]; then "$s" || exit 1; fi
+              [ -f "$s" ] && "$s"
             done
             for s in ../scripts/*.sh; do
-              "$s" || "$s" || echo "$s" >> /tmp/skipped.txt
+              [ -f "$s" ] && ("$s" || "$s" || echo "$s" >> /tmp/skipped.txt)
             done
           fi
           echo "SKIPPED LIBRARIES:"
-          cat /tmp/skipped.txt || true
+          cat /tmp/skipped.txt 2>/dev/null || true
+
       - name: Build
         run: |
-          export PATH=$PATH:$PS3DEV/bin:$PS3DEV/ppu/bin:$PS3DEV/spu/bin:$PSL1GHT/host/bin
-          FF=""; FL=""
+          set -e
+          export PATH="$PATH:$PS3DEV/bin:$PS3DEV/ppu/bin:$PS3DEV/spu/bin:$PSL1GHT/host/bin"
+
+          SRC_FILE="main.c"
+          if [ ! -f "$SRC_FILE" ] && [ -f "src/main.c" ]; then
+            SRC_FILE="src/main.c"
+          elif [ ! -f "$SRC_FILE" ] && [ -f "source/main.c" ]; then
+            SRC_FILE="source/main.c"
+          fi
+
+          FF=""
+          FL=""
           if [ -f "$PORTLIBS/include/libavformat/avformat.h" ]; then
             FF="-DHAVE_FFMPEG"
             FL="-lavformat -lavcodec -lswscale -lswresample -lavutil"
           fi
-          echo "ffmpeg flags: $FF"
-          M="-mhard-float -fmodulo-sched -ffunction-sections -fdata-sections"
-          I="-I$PORTLIBS/include -I$PORTLIBS/include/SDL2 -I$PORTLIBS/include/freetype2 -I$PSL1GHT/ppu/include -I$PS3DEV/ppu/include"
-          L="-L$PORTLIBS/lib -L$PSL1GHT/ppu/lib -L$PS3DEV/ppu/lib"
-          LIBS="-lSDL2_image -lSDL2_ttf -lSDL2 -lfreetype -lpng -ljpeg -lz -lm -laudio -lio -lsysutil -lsysmodule -lrt -llv2 -lgcm_sys -lrsx -lsysfs -lnet -lnetctl"
-          ppu-gcc -O2 -Wall -mcpu=cell $M $FF $I main.c $L $FL $LIBS -Wl,--gc-sections -o app.elf
+
+          CFLAGS_EXTRA="-ffunction-sections -fdata-sections"
+          INC_FLAGS="-I$PORTLIBS/include -I$PORTLIBS/include/SDL2 -I$PORTLIBS/include/freetype2 -I$PSL1GHT/ppu/include -I$PS3DEV/ppu/include"
+          LIB_DIRS="-L$PORTLIBS/lib -L$PSL1GHT/ppu/lib -L$PS3DEV/ppu/lib"
+          LIBS="-lSDL2_image -lSDL2_ttf -lSDL2 -lfreetype -lpng -ljpeg -lz -laudio -lio -lsysutil -lsysmodule -lrt -llv2 -lgcm_sys -lrsx -lsysfs -lnet -lnetctl -lm"
+
+          ppu-gcc -O2 -Wall -mcpu=cell $CFLAGS_EXTRA $FF $INC_FLAGS "$SRC_FILE" $LIB_DIRS $FL $LIBS -Wl,--gc-sections -o app.elf
+
           rm -rf build
           mkdir -p build/pkg/USRDIR
-          sprxlinker app.elf
-          CID=UP0001-USBMEDIA0_00-0000000000000000
-          make_self_npdrm app.elf build/pkg/USRDIR/EBOOT.BIN $CID
-          cp ICON0.PNG build/pkg/ICON0.PNG || true
-          SFO=$(find $PS3DEV $PSL1GHT -name sfo.xml | head -n 1)
-          sfo.py --title "USB Media Player" --appid USBMEDIA0 -f "$SFO" build/pkg/PARAM.SFO
-          pkg.py --contentid $CID build/pkg/ build/usb_media_player.pkg
+
+          if command -v sprxlinker >/dev/null 2>&1; then
+            sprxlinker app.elf || true
+          fi
+
+          CID="UP0001-USBMEDIA0_00-0000000000000000"
+          make_self_npdrm app.elf build/pkg/USRDIR/EBOOT.BIN "$CID"
+
+          if [ -f "ICON0.PNG" ]; then
+            cp ICON0.PNG build/pkg/ICON0.PNG
+          elif [ -f "pkg/ICON0.PNG" ]; then
+            cp pkg/ICON0.PNG build/pkg/ICON0.PNG
+          fi
+
+          SFO_XML=$(find "$PS3DEV" "$PSL1GHT" -name "sfo.xml" 2>/dev/null | head -n 1)
+          if [ -z "$SFO_XML" ]; then
+            echo "Error: sfo.xml not found"
+            exit 1
+          fi
+
+          sfo.py --title "USB Media Player" --appid USBMEDIA0 -f "$SFO_XML" build/pkg/PARAM.SFO
+          pkg.py --contentid "$CID" build/pkg/ build/usb_media_player.pkg
+
       - uses: actions/upload-artifact@v4
         with:
           name: USB_Media_Player_PKG
