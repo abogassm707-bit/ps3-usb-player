@@ -17,6 +17,7 @@ jobs:
           export PATH=$PATH:$PS3DEV/bin:$PS3DEV/ppu/bin:$PS3DEV/spu/bin
           if [ ! -d "$PORTLIBS/include/SDL2" ]; then
             command -v git || (apt-get update && apt-get install -y git)
+            sed -i '1i #include <sys/types.h>\n#include <time.h>' $PS3DEV/ppu/powerpc64-ps3-elf/include/sys/utime.h
             git clone --depth 1 https://github.com/ps3dev/ps3libraries.git /tmp/ps3libraries
             cd /tmp/ps3libraries && ./libraries.sh
           fi
