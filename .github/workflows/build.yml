@@ -26,17 +26,25 @@ jobs:
               if [ -f "$s" ]; then "$s" || exit 1; fi
             done
             for s in ../scripts/*.sh; do
-              "$s" || "$s" || echo "SKIPPED $s"
+              "$s" || "$s" || echo "$s" >> /tmp/skipped.txt
             done
           fi
+          echo "SKIPPED LIBRARIES:"
+          cat /tmp/skipped.txt || true
       - name: Build
         run: |
           export PATH=$PATH:$PS3DEV/bin:$PS3DEV/ppu/bin:$PS3DEV/spu/bin:$PSL1GHT/host/bin
+          FF=""; FL=""
+          if [ -f "$PORTLIBS/include/libavformat/avformat.h" ]; then
+            FF="-DHAVE_FFMPEG"
+            FL="-lavformat -lavcodec -lswscale -lswresample -lavutil"
+          fi
+          echo "ffmpeg flags: $FF"
           M="-mhard-float -fmodulo-sched -ffunction-sections -fdata-sections"
           I="-I$PORTLIBS/include -I$PORTLIBS/include/SDL2 -I$PORTLIBS/include/freetype2 -I$PSL1GHT/ppu/include -I$PS3DEV/ppu/include"
           L="-L$PORTLIBS/lib -L$PSL1GHT/ppu/lib -L$PS3DEV/ppu/lib"
-          LIBS="-lavformat -lavcodec -lswscale -lswresample -lavutil -lSDL2_image -lSDL2_ttf -lSDL2 -lfreetype -lpng -ljpeg -lz -lm -laudio -lio -lsysutil -lsysmodule -lrt -llv2 -lgcm_sys -lrsx -lsysfs -lnet -lnetctl"
-          ppu-gcc -O2 -Wall -mcpu=cell $M $I main.c $L $LIBS -Wl,--gc-sections -o app.elf
+          LIBS="-lSDL2_image -lSDL2_ttf -lSDL2 -lfreetype -lpng -ljpeg -lz -lm -laudio -lio -lsysutil -lsysmodule -lrt -llv2 -lgcm_sys -lrsx -lsysfs -lnet -lnetctl"
+          ppu-gcc -O2 -Wall -mcpu=cell $M $FF $I main.c $L $FL $LIBS -Wl,--gc-sections -o app.elf
           rm -rf build
           mkdir -p build/pkg/USRDIR
           sprxlinker app.elf
