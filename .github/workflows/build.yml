@@ -53,7 +53,7 @@ jobs:
           cp ICON0.PNG build/pkg/ICON0.PNG || true
           SFO=$(find $PS3DEV $PSL1GHT -name sfo.xml | head -n 1)
           sfo.py --title "USB Media Player" --appid USBMEDIA0 -f "$SFO" build/pkg/PARAM.SFO
-          pkg.py --contentid $CID build/pkg build/usb_media_player.pkg
+          pkg.py --contentid $CID build/pkg/ build/usb_media_player.pkg
       - uses: actions/upload-artifact@v4
         with:
           name: USB_Media_Player_PKG
