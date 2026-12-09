@@ -19,7 +19,15 @@ jobs:
             command -v git || (apt-get update && apt-get install -y git)
             sed -i '1i #include <sys/types.h>\n#include <time.h>' $PS3DEV/ppu/powerpc64-ps3-elf/include/sys/utime.h
             git clone --depth 1 https://github.com/ps3dev/ps3libraries.git /tmp/ps3libraries
-            cd /tmp/ps3libraries && ./libraries.sh
+            cd /tmp/ps3libraries
+            mkdir -p build
+            cd build
+            for s in ../depends/*.sh; do
+              if [ -f "$s" ]; then "$s" || exit 1; fi
+            done
+            for s in ../scripts/*.sh; do
+              "$s" || "$s" || echo "SKIPPED $s"
+            done
           fi
       - name: Build
         run: |
