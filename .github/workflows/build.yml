@@ -1,41 +1,39 @@
-name: Build PKG
-on:
-  push:
-  workflow_dispatch:
-jobs:
-  build:
-    runs-on: ubuntu-latest
-    container: ghcr.io/altps3/ps3dev:latest
-    env:
-      PS3DEV: /usr/local/ps3dev
-      PSL1GHT: /usr/local/ps3dev
-      PORTLIBS: /usr/local/ps3dev/portlibs/ppu
-    steps:
-      - uses: actions/checkout@v4
-      - name: Libraries
-        run: |
-          export PATH=$PATH:$PS3DEV/bin:$PS3DEV/ppu/bin:$PS3DEV/spu/bin
-          if [ ! -d "$PORTLIBS/include/SDL2" ]; then
-            command -v git || (apt-get update && apt-get install -y git)
-            sed -i '1i #include <sys/types.h>\n#include <time.h>' $PS3DEV/ppu/powerpc64-ps3-elf/include/sys/utime.h
-            git clone --depth 1 https://github.com/ps3dev/ps3libraries.git /tmp/ps3libraries
-            cd /tmp/ps3libraries
-            mkdir -p build
-            cd build
-            for s in ../depends/*.sh; do
-              if [ -f "$s" ]; then "$s" || exit 1; fi
-            done
-            for s in ../scripts/*.sh; do
-              "$s" || "$s" || echo "SKIPPED $s"
-            done
-          fi
-      - name: Build
-        run: |
-          export PATH=$PATH:$PS3DEV/bin:$PS3DEV/ppu/bin:$PS3DEV/spu/bin
-          make
-      - uses: actions/upload-artifact@v4
-        with:
-          name: USB_Media_Player_PKG
-          path: |
-            build/*.pkg
-            build/pkg/USRDIR/EBOOT.BIN
+ifeq ($(strip $(PSL1GHT)),)
+$(error "Set PSL1GHT env var")
+endif
+include $(PSL1GHT)/ppu_rules
+.RECIPEPREFIX := >
+
+TARGET    := usb_media_player
+TITLE     := USB Media Player
+APPID     := USBMEDIA0
+CONTENTID := UP0001-$(APPID)_00-0000000000000000
+SRC       := $(wildcard *.c)
+OBJ       := $(SRC:.c=.o)
+PL        := $(PORTLIBS)
+SFOXML    := $(shell find $(PS3DEV) -name sfo.xml 2>/dev/null | head -n 1)
+export PATH := $(PATH):$(PSL1GHT)/host/bin:$(PS3DEV)/bin
+
+CFLAGS  := -O2 -Wall -mcpu=cell $(MACHDEP) -I$(PL)/include -I$(PL)/include/SDL2 -I$(PL)/include/freetype2 -I$(PSL1GHT)/ppu/include -I$(PS3DEV)/ppu/include
+LDFLAGS := $(MACHDEP) -L$(PL)/lib -L$(PSL1GHT)/ppu/lib -L$(PS3DEV)/ppu/lib
+LIBS    := -lavformat -lavcodec -lswscale -lswresample -lavutil -lSDL2_image -lSDL2_ttf -lSDL2 -lfreetype -lpng -ljpeg -lz -lm -laudio -lio -lsysutil -lsysmodule -lrt -llv2 -lgcm_sys -lrsx -lsysfs -lnet -lnetctl
+
+all: pkg
+
+$(TARGET).elf: $(OBJ)
+> $(CC) $(LDFLAGS) $(OBJ) $(LIBS) -o $@
+
+%.o: %.c
+> $(CC) $(CFLAGS) -c $< -o $@
+
+pkg: $(TARGET).elf
+> rm -rf build
+> mkdir -p build/pkg/USRDIR
+> sprxlinker $(TARGET).elf
+> make_self_npdrm $(TARGET).elf build/pkg/USRDIR/EBOOT.BIN $(CONTENTID)
+> cp ICON0.PNG build/pkg/ICON0.PNG || true
+> sfo.py --title "$(TITLE)" --appid "$(APPID)" -f $(SFOXML) build/pkg/PARAM.SFO
+> pkg.py --contentid $(CONTENTID) build/pkg build/$(TARGET).pkg
+
+clean:
+> rm -rf build *.o $(TARGET).elf
