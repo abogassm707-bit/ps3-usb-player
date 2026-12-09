@@ -45,11 +45,18 @@ jobs:
           set -e
           export PATH="$PATH:$PS3DEV/bin:$PS3DEV/ppu/bin:$PS3DEV/spu/bin:$PSL1GHT/host/bin"
 
-          SRC_FILE="main.c"
-          if [ ! -f "$SRC_FILE" ] && [ -f "src/main.c" ]; then
-            SRC_FILE="src/main.c"
-          elif [ ! -f "$SRC_FILE" ] && [ -f "source/main.c" ]; then
-            SRC_FILE="source/main.c"
+          ls -la
+          C_FILES=$(find . -maxdepth 3 -name "*.c" ! -path "./build/*" | tr '\n' ' ')
+          echo "Found C files: $C_FILES"
+
+          if [ -z "$C_FILES" ]; then
+            echo "Error: No .c source files found in repository!"
+            exit 1
+          fi
+
+          if ! grep -rnE "int[[:space:]]+main[[:space:]]*\(" . --exclude-dir=.git --exclude-dir=build >/dev/null 2>&1; then
+            echo "Error: 'main' function not found in any .c file!"
+            exit 1
           fi
 
           FF=""
@@ -64,7 +71,7 @@ jobs:
           LIB_DIRS="-L$PORTLIBS/lib -L$PSL1GHT/ppu/lib -L$PS3DEV/ppu/lib"
           LIBS="-lSDL2_image -lSDL2_ttf -lSDL2 -lfreetype -lpng -ljpeg -lz -laudio -lio -lsysutil -lsysmodule -lrt -llv2 -lgcm_sys -lrsx -lsysfs -lnet -lnetctl -lm"
 
-          ppu-gcc -O2 -Wall -mcpu=cell $CFLAGS_EXTRA $FF $INC_FLAGS "$SRC_FILE" $LIB_DIRS $FL $LIBS -Wl,--gc-sections -o app.elf
+          ppu-gcc -O2 -Wall -mcpu=cell $CFLAGS_EXTRA $FF $INC_FLAGS $C_FILES $LIB_DIRS $FL $LIBS -Wl,--gc-sections -o app.elf
 
           rm -rf build
           mkdir -p build/pkg/USRDIR
