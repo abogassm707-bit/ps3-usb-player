@@ -15,31 +15,6 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Libraries
-        run: |
-          set -e
-          export PATH="$PATH:$PS3DEV/bin:$PS3DEV/ppu/bin:$PS3DEV/spu/bin:$PSL1GHT/host/bin"
-          UTIME_H="$PS3DEV/ppu/powerpc64-ps3-elf/include/sys/utime.h"
-          if [ -f "$UTIME_H" ] && ! grep -q "#include <sys/types.h>" "$UTIME_H"; then
-            sed -i '1i #include <sys/types.h>\n#include <time.h>' "$UTIME_H"
-          fi
-
-          if [ ! -d "$PORTLIBS/include/SDL2" ]; then
-            command -v git || (apt-get update && apt-get install -y git)
-            rm -rf /tmp/ps3libraries
-            git clone --depth 1 https://github.com/ps3dev/ps3libraries.git /tmp/ps3libraries
-            mkdir -p /tmp/ps3libraries/build
-            cd /tmp/ps3libraries/build
-            for s in ../depends/*.sh; do
-              [ -f "$s" ] && "$s"
-            done
-            for s in ../scripts/*.sh; do
-              [ -f "$s" ] && ("$s" || "$s" || echo "$s" >> /tmp/skipped.txt)
-            done
-          fi
-          echo "SKIPPED LIBRARIES:"
-          cat /tmp/skipped.txt 2>/dev/null || true
-
       - name: Build
         run: |
           set -e
@@ -59,19 +34,12 @@ jobs:
             exit 1
           fi
 
-          FF=""
-          FL=""
-          if [ -f "$PORTLIBS/include/libavformat/avformat.h" ]; then
-            FF="-DHAVE_FFMPEG"
-            FL="-lavformat -lavcodec -lswscale -lswresample -lavutil"
-          fi
-
           CFLAGS_EXTRA="-ffunction-sections -fdata-sections"
-          INC_FLAGS="-I$PORTLIBS/include -I$PORTLIBS/include/SDL2 -I$PORTLIBS/include/freetype2 -I$PSL1GHT/ppu/include -I$PS3DEV/ppu/include"
+          INC_FLAGS="-I./source -I$PORTLIBS/include -I$PSL1GHT/ppu/include -I$PS3DEV/ppu/include"
           LIB_DIRS="-L$PORTLIBS/lib -L$PSL1GHT/ppu/lib -L$PS3DEV/ppu/lib"
-          LIBS="-lSDL2_image -lSDL2_ttf -lSDL2 -lfreetype -lpng -ljpeg -lz -laudio -lio -lsysutil -lsysmodule -lrt -llv2 -lgcm_sys -lrsx -lsysfs -lnet -lnetctl -lm"
+          LIBS="-laudio -lio -lsysutil -lsysmodule -lrt -llv2 -lgcm_sys -lrsx -lsysfs -lnet -lnetctl -lm"
 
-          ppu-gcc -O2 -Wall -mcpu=cell $CFLAGS_EXTRA $FF $INC_FLAGS $C_FILES $LIB_DIRS $FL $LIBS -Wl,--gc-sections -o app.elf
+          ppu-gcc -O2 -Wall -mcpu=cell $CFLAGS_EXTRA $INC_FLAGS $C_FILES $LIB_DIRS $LIBS -Wl,--gc-sections -o app.elf
 
           rm -rf build
           mkdir -p build/pkg/USRDIR
@@ -80,7 +48,7 @@ jobs:
             sprxlinker app.elf || true
           fi
 
-          CID="UP0001-USBMEDIA0_00-0000000000000000"
+          CID="UP0001-USBFM0001_00-0000000000000000"
           make_self_npdrm app.elf build/pkg/USRDIR/EBOOT.BIN "$CID"
 
           if [ -f "ICON0.PNG" ]; then
@@ -95,12 +63,12 @@ jobs:
             exit 1
           fi
 
-          sfo.py --title "USB Media Player" --appid USBMEDIA0 -f "$SFO_XML" build/pkg/PARAM.SFO
-          pkg.py --contentid "$CID" build/pkg/ build/usb_media_player.pkg
+          sfo.py --title "USB File Manager" --appid USBFM0001 -f "$SFO_XML" build/pkg/PARAM.SFO
+          pkg.py --contentid "$CID" build/pkg/ build/usb_file_manager.pkg
 
       - uses: actions/upload-artifact@v4
         with:
-          name: USB_Media_Player_PKG
+          name: USB-File-Manager-Official
           path: |
             build/*.pkg
             build/pkg/USRDIR/EBOOT.BIN
