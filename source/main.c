@@ -1,351 +1,536 @@
-
+/* USB File Manager - PS3 (PSL1GHT) - Phase 1: file browser + file operations
+ * UNTESTED on real hardware. See README. */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <dirent.h>
-#include <sys/types.h>
-#include <sys/stat.h>
+#include <strings.h>
+#include <stdarg.h>
+#include <malloc.h>
 #include <unistd.h>
-#include <errno.h>
+#include <dirent.h>
+#include <time.h>
+#include <sys/stat.h>
+#include <ppu-types.h>
+#include <sysutil/sysutil.h>
+#include <sysutil/video.h>
+#include <rsx/rsx.h>
 #include <io/pad.h>
+#include <sys/file.h>
+#include "font8x8.h"
 
-#define MAX_FILES 128
-#define MAX_PATH 512
-#define MAX_NAME 256
-#define USB_COUNT 8
+#define CB_SIZE   0x100000
+#define HOST_SIZE (32*1024*1024)
+#define MAXE 2048
+#define IOBUF (512*1024)
 
-typedef struct {
-    char name[MAX_NAME];
-    int is_dir;
-    unsigned long long size;
-} FileEntry;
+#define BG    0x0B0B0F
+#define PANEL 0x1E1E24
+#define BLUE  0x1E6FE8
+#define WHITE 0xFFFFFF
+#define GRAY  0xA0A0A8
+#define RED   0xE04040
 
-static const char *volumes[] = {
-    "/dev_hdd0",
-    "/dev_usb000",
-    "/dev_usb001",
-    "/dev_usb002",
-    "/dev_usb003",
-    "/dev_usb004",
-    "/dev_usb005",
-    "/dev_usb006",
-    "/dev_usb007"
-};
+/* ---------- video ---------- */
+static gcmContextData *ctx;
+static u32 *buf[2], *shadow;
+static u32 off[2];
+static int cb = 0, W, H;
 
-static const char *volume_names[] = {
-    "Internal HDD",
-    "USB 000",
-    "USB 001",
-    "USB 002",
-    "USB 003",
-    "USB 004",
-    "USB 005",
-    "USB 006",
-    "USB 007"
-};
-
-static FileEntry files[MAX_FILES];
-static int file_count = 0;
-static int selected = 0;
-static int current_volume = 0;
-static char current_path[MAX_PATH];
-
-/* Clear terminal output */
-static void clear_screen(void)
-{
-    printf("\033[2J\033[H");
-}
-
-/* Check whether a directory is accessible */
-static int directory_exists(const char *path)
-{
-    DIR *dir = opendir(path);
-
-    if (dir == NULL)
-        return 0;
-
-    closedir(dir);
-    return 1;
-}
-
-/* Scan current directory */
-static void scan_directory(void)
-{
-    DIR *dir;
-    struct dirent *entry;
-
-    file_count = 0;
-    selected = 0;
-
-    dir = opendir(current_path);
-
-    if (dir == NULL) {
-        return;
+static void init_video(void) {
+    void *host = memalign(1024 * 1024, HOST_SIZE);
+    rsxInit(&ctx, CB_SIZE, HOST_SIZE, host);
+    videoState vs; videoGetState(0, 0, &vs);
+    videoResolution vr; videoGetResolution(vs.displayMode.resolution, &vr);
+    W = vr.width; H = vr.height;
+    videoConfiguration vc; memset(&vc, 0, sizeof vc);
+    vc.resolution = vs.displayMode.resolution;
+    vc.format = VIDEO_BUFFER_FORMAT_XRGB;
+    vc.pitch = W * 4;
+    vc.aspect = vs.displayMode.aspect;
+    videoConfigure(0, &vc, NULL, 0);
+    gcmSetFlipMode(GCM_FLIP_VSYNC);
+    for (int i = 0; i < 2; i++) {
+        buf[i] = (u32 *)rsxMemalign(64, W * H * 4);
+        gcmAddressToOffset(buf[i], &off[i]);
+        gcmSetDisplayBuffer(i, off[i], W * 4, W, H);
     }
+    gcmResetFlipStatus();
+    shadow = (u32 *)malloc(W * H * 4);
+}
 
-    while ((entry = readdir(dir)) != NULL) {
+static int first_flip = 1;
+static void present(void) {
+    if (!first_flip) {
+        while (gcmGetFlipStatus() != 0) usleep(200);
+    }
+    first_flip = 0;
+    gcmResetFlipStatus();
+    memcpy(buf[cb], shadow, (size_t)W * H * 4);
+    gcmSetFlip(ctx, cb);
+    rsxFlushBuffer(ctx);
+    gcmSetWaitFlip(ctx);
+    cb ^= 1;
+}
+
+/* ---------- drawing ---------- */
+static void rect(int x, int y, int w, int h, u32 c) {
+    if (x < 0) { w += x; x = 0; }
+    if (y < 0) { h += y; y = 0; }
+    if (x + w > W) w = W - x;
+    if (y + h > H) h = H - y;
+    for (int j = 0; j < h; j++) {
+        u32 *p = shadow + (size_t)(y + j) * W + x;
+        for (int i = 0; i < w; i++) p[i] = c;
+    }
+}
+
+static void glyph(int x, int y, int ch, u32 c, int s) {
+    if (ch < 32 || ch > 126) ch = '?';
+    const unsigned char *g = font8x8[ch - 32];
+    for (int r = 0; r < 8; r++)
+        for (int b = 0; b < 8; b++)
+            if (g[r] & (1 << b)) rect(x + b * s, y + r * s, s, s, c);
+}
+
+/* maxcols <= 0: unlimited. UTF-8 multi-byte chars are drawn as one '?' */
+static void text(int x, int y, const char *t, u32 c, int s, int maxcols) {
+    int n = 0;
+    for (; *t; t++) {
+        unsigned char u = (unsigned char)*t;
+        if (u >= 0x80 && u < 0xC0) continue;
+        if (maxcols > 0 && n >= maxcols) break;
+        glyph(x + n * 8 * s, y, u >= 0x80 ? '?' : u, c, s);
+        n++;
+    }
+}
+
+/* ---------- state ---------- */
+typedef struct { char name[256]; char path[512]; int dir; u64 size; long mt; int sel; } Ent;
+static Ent ents[MAXE];
+static int nent, cur, scroll_, in_root = 1, sortmode = 0, dirty = 1;
+static char cwd[512];
+static const char *sortname[] = { "Name", "Size", "Date" };
+static char tg[256][512], clip[256][512];
+static int nt, nclip, clipmove;
+enum { P_NONE, P_MENU, P_MSG, P_DEL };
+static int pop = P_NONE, mcur;
+static char msgtext[300], errbuf[200];
+static u8 *iobuf;
+static u64 done_b, total_b;
+static int cancel_op;
+
+static void msg(const char *f, ...) {
+    va_list a; va_start(a, f); vsnprintf(msgtext, sizeof msgtext, f, a); va_end(a);
+    pop = P_MSG; dirty = 1;
+}
+static void err(const char *s) { snprintf(errbuf, sizeof errbuf, "%s", s); }
+
+static void fmt_size(u64 v, char *o) {
+    if (v >= (1ULL << 30)) sprintf(o, "%.2f GB", (double)v / (1ULL << 30));
+    else if (v >= (1ULL << 20)) sprintf(o, "%.1f MB", (double)v / (1ULL << 20));
+    else if (v >= 1024) sprintf(o, "%.1f KB", (double)v / 1024);
+    else sprintf(o, "%u B", (unsigned)v);
+}
+
+/* ---------- pad ---------- */
+enum { B_UP = 1, B_DN = 2, B_LF = 4, B_RT = 8, B_X = 16, B_O = 32, B_SQ = 64,
+       B_TR = 128, B_ST = 256, B_L1 = 512, B_R1 = 1024 };
+static u32 read_pad(void) {
+    padInfo i; padData d; u32 m = 0;
+    ioPadGetInfo(&i);
+    if (!i.status[0]) return 0;
+    ioPadGetData(0, &d);
+    if (d.BTN_UP) m |= B_UP;       if (d.BTN_DOWN) m |= B_DN;
+    if (d.BTN_LEFT) m |= B_LF;     if (d.BTN_RIGHT) m |= B_RT;
+    if (d.BTN_CROSS) m |= B_X;     if (d.BTN_CIRCLE) m |= B_O;
+    if (d.BTN_SQUARE) m |= B_SQ;   if (d.BTN_TRIANGLE) m |= B_TR;
+    if (d.BTN_START) m |= B_ST;    if (d.BTN_L1) m |= B_L1;
+    if (d.BTN_R1) m |= B_R1;
+    return m;
+}
+
+/* ---------- file system helpers ---------- */
+static u64 get_free(const char *p) {
+    u32 bs; u64 fb;
+    if (sysFsGetFreeSize(p, &bs, &fb) == 0) return (u64)bs * fb;
+    return 0;
+}
+static void dev_of(const char *p, char *o) {
+    const char *s = strchr(p + 1, '/');
+    size_t n = s ? (size_t)(s - p) : strlen(p);
+    if (n > 63) n = 63;
+    memcpy(o, p, n); o[n] = 0;
+}
+static int is_dot(const char *n) { return !strcmp(n, ".") || !strcmp(n, ".."); }
+
+static int cmp(const void *a, const void *b) {
+    const Ent *x = a, *y = b;
+    if (x->dir != y->dir) return y->dir - x->dir;
+    if (sortmode == 1 && x->size != y->size) return x->size < y->size ? 1 : -1;
+    if (sortmode == 2 && x->mt != y->mt) return x->mt < y->mt ? 1 : -1;
+    return strcasecmp(x->name, y->name);
+}
+
+static const char *devs[] = { "/dev_hdd0", "/dev_usb000", "/dev_usb001", "/dev_usb002",
+    "/dev_usb003", "/dev_usb004", "/dev_usb005", "/dev_usb006", "/dev_usb007" };
+
+static void scan_root(void) {
+    int old = nent;
+    nent = 0; in_root = 1; cwd[0] = 0;
+    for (int i = 0; i < 9; i++) {
+        DIR *d = opendir(devs[i]);
+        if (!d) continue;
+        closedir(d);
+        Ent *e = &ents[nent++];
+        memset(e, 0, sizeof *e);
+        snprintf(e->name, sizeof e->name, i == 0 ? "Internal HDD (%s)" : "USB Storage (%s)", devs[i]);
+        snprintf(e->path, sizeof e->path, "%s", devs[i]);
+        e->dir = 1; e->size = get_free(devs[i]);
+    }
+    if (cur >= nent) cur = nent ? nent - 1 : 0;
+    if (old != nent) dirty = 1;
+}
+
+static void load_dir(void) {
+    nent = 0; cur = 0; scroll_ = 0; in_root = 0;
+    DIR *d = opendir(cwd);
+    if (!d) { scan_root(); msg("Cannot open folder. Device disconnected or unsupported file system."); return; }
+    struct dirent *de;
+    while ((de = readdir(d)) && nent < MAXE) {
+        if (is_dot(de->d_name)) continue;
+        Ent *e = &ents[nent];
+        memset(e, 0, sizeof *e);
+        snprintf(e->name, sizeof e->name, "%s", de->d_name);
+        snprintf(e->path, sizeof e->path, "%s/%s", cwd, de->d_name);
         struct stat st;
-        char full_path[MAX_PATH];
-
-        if (strcmp(entry->d_name, ".") == 0 ||
-            strcmp(entry->d_name, "..") == 0)
-            continue;
-
-        if (file_count >= MAX_FILES)
-            break;
-
-        if (snprintf(full_path, sizeof(full_path),
-                     "%s/%s", current_path,
-                     entry->d_name) >= (int)sizeof(full_path))
-            continue;
-
-        if (stat(full_path, &st) != 0)
-            continue;
-
-        strncpy(files[file_count].name,
-                entry->d_name, MAX_NAME - 1);
-
-        files[file_count].name[MAX_NAME - 1] = '\0';
-
-        files[file_count].is_dir = S_ISDIR(st.st_mode);
-        files[file_count].size =
-            (unsigned long long)st.st_size;
-
-        file_count++;
+        if (stat(e->path, &st) == 0) {
+            e->dir = S_ISDIR(st.st_mode); e->size = st.st_size; e->mt = (long)st.st_mtime;
+        }
+        nent++;
     }
+    closedir(d);
+    qsort(ents, nent, sizeof(Ent), cmp);
+    dirty = 1;
+}
 
+static void enter(const char *p) { snprintf(cwd, sizeof cwd, "%s", p); load_dir(); }
+static void go_up(void) {
+    if (!strchr(cwd + 1, '/')) { scan_root(); cur = 0; scroll_ = 0; dirty = 1; return; }
+    char *s = strrchr(cwd, '/'); *s = 0; load_dir();
+}
+
+/* ---------- operations ---------- */
+static void progress(const char *what) {
+    static int tick;
+    if (++tick % 4) return;
+    if (read_pad() & B_O) cancel_op = 1;
+    char a[32], b[32], l[300];
+    fmt_size(done_b, a); fmt_size(total_b, b);
+    int pct = total_b ? (int)(done_b * 100 / total_b) : 0;
+    snprintf(l, sizeof l, "%s", what);
+    int sc = H >= 720 ? 2 : 1, bw = W / 2, bx = (W - bw) / 2, by = H / 2 - 30 * sc;
+    rect(bx - 10, by - 10, bw + 20, 80 * sc, PANEL);
+    text(bx, by, "Working... (O = cancel)", WHITE, sc, 0);
+    text(bx, by + 12 * sc, l, GRAY, sc, bw / (8 * sc));
+    rect(bx, by + 28 * sc, bw, 10 * sc, BG);
+    rect(bx, by + 28 * sc, bw * pct / 100, 10 * sc, BLUE);
+    char t[80]; snprintf(t, sizeof t, "%d%%  %s / %s", pct, a, b);
+    text(bx, by + 42 * sc, t, WHITE, sc, 0);
+    present();
+}
+
+static u64 tree_size(const char *p) {
+    struct stat st;
+    if (stat(p, &st)) return 0;
+    if (!S_ISDIR(st.st_mode)) return st.st_size;
+    u64 t = 0; DIR *d = opendir(p); if (!d) return 0;
+    struct dirent *e; char c[512];
+    while ((e = readdir(d))) {
+        if (is_dot(e->d_name)) continue;
+        snprintf(c, sizeof c, "%s/%s", p, e->d_name);
+        t += tree_size(c);
+    }
+    closedir(d);
+    return t;
+}
+
+static int copy_file(const char *s, const char *d) {
+    struct stat fst;
+    if (!strncmp(d, "/dev_usb", 8) && stat(s, &fst) == 0 && (u64)fst.st_size > 0xFFFFFFFFULL) {
+        err("File is over 4 GB: FAT32 cannot store it"); return -1;
+    }
+    FILE *in = fopen(s, "rb");
+    if (!in) { err("Cannot read source file"); return -1; }
+    FILE *out = fopen(d, "wb");
+    if (!out) { fclose(in); err("Cannot write (read-only or unsupported file system)"); return -1; }
+    size_t n; int rc = 0;
+    while ((n = fread(iobuf, 1, IOBUF, in)) > 0) {
+        if (fwrite(iobuf, 1, n, out) != n) { err("Write failed: disk full or device disconnected"); rc = -1; break; }
+        done_b += n;
+        progress(s);
+        if (cancel_op) { err("Cancelled"); rc = -1; break; }
+    }
+    if (!rc && ferror(in)) { err("Read failed or device disconnected"); rc = -1; }
+    fclose(in);
+    if (fclose(out) != 0 && !rc) { err("Close failed"); rc = -1; }
+    if (rc) remove(d);
+    return rc;
+}
+
+static int copy_tree(const char *s, const char *d) {
+    struct stat st;
+    if (stat(s, &st)) { err("Cannot read source"); return -1; }
+    if (!S_ISDIR(st.st_mode)) return copy_file(s, d);
+    if (mkdir(d, 0777)) { err("Cannot create folder at destination"); return -1; }
+    DIR *dir = opendir(s);
+    if (!dir) { err("Cannot open source folder"); return -1; }
+    struct dirent *e; char c1[512], c2[512]; int rc = 0;
+    while (!rc && (e = readdir(dir))) {
+        if (is_dot(e->d_name)) continue;
+        snprintf(c1, sizeof c1, "%s/%s", s, e->d_name);
+        snprintf(c2, sizeof c2, "%s/%s", d, e->d_name);
+        rc = copy_tree(c1, c2);
+    }
     closedir(dir);
+    return rc;
 }
 
-/* Show current directory */
-static void draw_screen(void)
-{
-    int i;
-
-    clear_screen();
-
-    printf("====================================\n");
-    printf("          USB FILE MANAGER          \n");
-    printf("====================================\n\n");
-
-    printf("Storage: %s\n", volume_names[current_volume]);
-    printf("Path: %s\n\n", current_path);
-
-    printf("------------------------------------\n");
-
-    if (file_count == 0) {
-        printf("No files found or directory empty.\n");
-    }
-
-    for (i = 0; i < file_count; i++) {
-        printf("%c %s %s",
-               (i == selected) ? '>' : ' ',
-               files[i].is_dir ? "[DIR]" : "[FILE]",
-               files[i].name);
-
-        if (!files[i].is_dir) {
-            printf("  (%llu bytes)", files[i].size);
+static int del_tree(const char *p) {
+    struct stat st;
+    if (stat(p, &st)) { err("Cannot access item"); return -1; }
+    if (S_ISDIR(st.st_mode)) {
+        DIR *d = opendir(p);
+        if (!d) { err("Cannot open folder"); return -1; }
+        struct dirent *e; char c[512]; int rc = 0;
+        while (!rc && (e = readdir(d))) {
+            if (is_dot(e->d_name)) continue;
+            snprintf(c, sizeof c, "%s/%s", p, e->d_name);
+            rc = del_tree(c);
         }
-
-        printf("\n");
+        closedir(d);
+        if (rc) return rc;
+        if (rmdir(p)) { err("Cannot delete folder (read-only?)"); return -1; }
+        return 0;
     }
-
-    printf("------------------------------------\n\n");
-
-    printf("D-PAD : Navigate\n");
-    printf("X     : Open directory\n");
-    printf("O     : Back\n");
-    printf("L1/R1 : Change storage\n");
-    printf("START : Exit\n");
-    printf("\n");
-
-    fflush(stdout);
+    if (remove(p)) { err("Cannot delete file (read-only?)"); return -1; }
+    return 0;
 }
 
-/* Go to parent directory */
-static void go_back(void)
-{
-    char *last_slash;
-
-    if (strcmp(current_path, volumes[current_volume]) == 0)
-        return;
-
-    last_slash = strrchr(current_path, '/');
-
-    if (last_slash == NULL)
-        return;
-
-    if (last_slash == current_path) {
-        current_path[1] = '\0';
-    } else {
-        *last_slash = '\0';
+static void unique(char *p) {
+    struct stat st;
+    if (stat(p, &st)) return;
+    char b[512], e[64] = ""; snprintf(b, sizeof b, "%s", p);
+    char *dot = strrchr(b, '.'), *sl = strrchr(b, '/');
+    if (dot && sl && dot > sl) { snprintf(e, sizeof e, "%s", dot); *dot = 0; }
+    for (int i = 1; i < 1000; i++) {
+        snprintf(p, 512, "%s_%d%s", b, i, e);
+        if (stat(p, &st)) return;
     }
-
-    scan_directory();
 }
 
-/* Open selected directory */
-static void open_selected(void)
-{
-    char new_path[MAX_PATH];
-
-    if (selected < 0 || selected >= file_count)
-        return;
-
-    if (!files[selected].is_dir) {
-        return;
-    }
-
-    if (snprintf(new_path, sizeof(new_path),
-                 "%s/%s", current_path,
-                 files[selected].name) >= (int)sizeof(new_path))
-        return;
-
-    if (!directory_exists(new_path))
-        return;
-
-    strncpy(current_path, new_path, MAX_PATH - 1);
-    current_path[MAX_PATH - 1] = '\0';
-
-    scan_directory();
+static int gather(void) {
+    nt = 0;
+    for (int i = 0; i < nent && nt < 256; i++)
+        if (ents[i].sel) snprintf(tg[nt++], 512, "%s", ents[i].path);
+    if (!nt && nent) snprintf(tg[nt++], 512, "%s", ents[cur].path);
+    return nt;
 }
 
-/* Switch storage device */
-static void change_storage(int direction)
-{
-    int next = current_volume + direction;
-
-    if (next < 0)
-        next = USB_COUNT;
-
-    if (next > USB_COUNT)
-        next = 0;
-
-    /* Search for an accessible storage device */
-    for (int i = 0; i <= USB_COUNT; i++) {
-        int candidate = (next + i * direction +
-                         (direction < 0 ? USB_COUNT + 1 : 0))
-                        % (USB_COUNT + 1);
-
-        if (directory_exists(volumes[candidate])) {
-            current_volume = candidate;
-
-            strncpy(current_path, volumes[candidate],
-                    MAX_PATH - 1);
-
-            current_path[MAX_PATH - 1] = '\0';
-
-            scan_directory();
-            return;
+static void do_paste(void) {
+    if (!nclip) { msg("Clipboard is empty. Use Copy or Cut first."); return; }
+    char dv[64], sv[64];
+    dev_of(cwd, dv);
+    u64 need = 0;
+    for (int i = 0; i < nclip; i++) {
+        dev_of(clip[i], sv);
+        if (!clipmove || strcmp(sv, dv)) need += tree_size(clip[i]);
+    }
+    u64 fr = get_free(dv);
+    if (need && fr && need > fr) {
+        char a[32], b[32]; fmt_size(need, a); fmt_size(fr, b);
+        msg("Not enough space. Needed %s, free %s.", a, b);
+        return;
+    }
+    errbuf[0] = 0; done_b = 0; total_b = need; cancel_op = 0;
+    for (int i = 0; i < nclip && !errbuf[0]; i++) {
+        const char *base = strrchr(clip[i], '/') + 1;
+        char dst[512];
+        snprintf(dst, sizeof dst, "%s/%s", cwd, base);
+        size_t l = strlen(clip[i]);
+        if (!strncmp(dst, clip[i], l) && (dst[l] == '/' || dst[l] == 0) && strcmp(dst, clip[i])) {
+            err("Cannot copy a folder into itself"); break;
+        }
+        unique(dst);
+        dev_of(clip[i], sv);
+        if (clipmove && !strcmp(sv, dv)) {
+            if (rename(clip[i], dst)) err("Move failed");
+        } else {
+            if (copy_tree(clip[i], dst) == 0 && clipmove) del_tree(clip[i]);
         }
     }
+    if (clipmove && !errbuf[0]) nclip = 0;
+    load_dir();
+    if (errbuf[0]) msg("Error: %s", errbuf); else msg("Done.");
 }
 
-/* Main application */
-int main(int argc, char *argv[])
-{
-    padData pad;
-    int running = 1;
+static void do_delete(void) {
+    errbuf[0] = 0;
+    for (int i = 0; i < nt && !errbuf[0]; i++) del_tree(tg[i]);
+    load_dir();
+    if (errbuf[0]) msg("Error: %s", errbuf); else msg("Deleted.");
+}
 
-    (void)argc;
-    (void)argv;
+enum { M_COPY, M_CUT, M_PASTE, M_DEL, M_MKDIR, M_SORT, M_ALL, M_NONE, M_REFRESH, M_COUNT };
+static char sortlabel[40];
+static const char *mlabel(int i) {
+    static const char *l[] = { "Copy", "Cut (move)", "Paste here", "Delete", "New folder", "", "Select all",
+                               "Deselect all", "Refresh" };
+    if (i == M_SORT) { snprintf(sortlabel, sizeof sortlabel, "Sort by: %s", sortname[sortmode]); return sortlabel; }
+    return l[i];
+}
 
-    printf("Starting USB File Manager...\n");
-
-    /* Initialize controller */
-    if (ioPadInit(7) != 0) {
-        printf("ERROR: Controller initialization failed.\n");
-        return 1;
+static void run_menu(int i) {
+    pop = P_NONE; dirty = 1;
+    switch (i) {
+    case M_COPY: case M_CUT:
+        if (!gather()) break;
+        for (int k = 0; k < nt; k++) snprintf(clip[k], 512, "%s", tg[k]);
+        nclip = nt; clipmove = (i == M_CUT);
+        msg("%d item(s) in clipboard (%s).", nclip, clipmove ? "move" : "copy");
+        break;
+    case M_PASTE: do_paste(); break;
+    case M_DEL: if (gather()) pop = P_DEL; break;
+    case M_MKDIR: {
+        char p[512]; snprintf(p, sizeof p, "%s/New Folder", cwd); unique(p);
+        if (mkdir(p, 0777)) msg("Cannot create folder (read-only file system?)");
+        else load_dir();
+        break; }
+    case M_SORT: sortmode = (sortmode + 1) % 3; qsort(ents, nent, sizeof(Ent), cmp); break;
+    case M_ALL: for (int k = 0; k < nent; k++) ents[k].sel = 1; break;
+    case M_NONE: for (int k = 0; k < nent; k++) ents[k].sel = 0; break;
+    case M_REFRESH: load_dir(); break;
     }
+}
 
-    /* Select initial storage */
-    current_volume = 0;
+/* ---------- render ---------- */
+static void box(int w, int h, int *bx, int *by) {
+    *bx = (W - w) / 2; *by = (H - h) / 2;
+    rect(*bx - 4, *by - 4, w + 8, h + 8, BLUE);
+    rect(*bx, *by, w, h, PANEL);
+}
 
-    strncpy(current_path, volumes[current_volume],
-            MAX_PATH - 1);
+static void render(void) {
+    int sc = H >= 720 ? 2 : 1, cw = 8 * sc, rh = 12 * sc + 8, hh = 28 * sc, ft = 22 * sc, m = 12 * sc;
+    rect(0, 0, W, H, BG);
+    rect(0, 0, W, hh, PANEL); rect(0, hh - 2, W, 2, BLUE);
+    int ty = (hh - 8 * sc) / 2;
+    text(m, ty, "USB File Manager", BLUE, sc, 0);
+    text(m + 18 * cw, ty, in_root ? "Storage devices" : cwd, WHITE, sc, (W - 2 * m) / cw - 18);
 
-    current_path[MAX_PATH - 1] = '\0';
-
-    if (!directory_exists(current_path)) {
-        int found = 0;
-
-        for (int i = 1; i <= USB_COUNT; i++) {
-            if (directory_exists(volumes[i])) {
-                current_volume = i;
-                strncpy(current_path, volumes[i],
-                        MAX_PATH - 1);
-                current_path[MAX_PATH - 1] = '\0';
-                found = 1;
-                break;
-            }
-        }
-
-        if (!found) {
-            printf("No accessible storage found.\n");
-            ioPadEnd();
-            return 1;
+    int top = hh + m, rows = (H - top - ft - m) / rh;
+    if (cur < scroll_) scroll_ = cur;
+    if (cur >= scroll_ + rows) scroll_ = cur - rows + 1;
+    if (nent == 0) text(m, top, in_root ? "No storage found. Connect a USB drive, then press START." : "(empty folder)", GRAY, sc, 0);
+    int namecols = (W - 2 * m) / cw - 28;
+    for (int i = 0; i < rows && scroll_ + i < nent; i++) {
+        Ent *e = &ents[scroll_ + i];
+        int y = top + i * rh;
+        if (scroll_ + i == cur) rect(m / 2, y - 3, W - m, rh, BLUE);
+        char pre[16];
+        snprintf(pre, sizeof pre, "%s%s ", e->sel ? "[x]" : "   ", e->dir ? "[D]" : "   ");
+        text(m, y, pre, e->sel ? 0xFFD040 : GRAY, sc, 0);
+        text(m + 8 * cw, y, e->name, WHITE, sc, namecols - 8);
+        char sz[48] = "";
+        if (in_root) { char t[32]; fmt_size(e->size, t); snprintf(sz, sizeof sz, "%s free", t); }
+        else if (e->dir) snprintf(sz, sizeof sz, "<DIR>");
+        else fmt_size(e->size, sz);
+        text(W - m - 26 * cw, y, sz, WHITE, sc, 12);
+        if (!in_root && e->mt) {
+            time_t t = e->mt; struct tm *tm = gmtime(&t);
+            if (tm) { char d[16]; snprintf(d, sizeof d, "%04d-%02d-%02d", tm->tm_year + 1900, tm->tm_mon + 1, tm->tm_mday);
+                      text(W - m - 11 * cw, y, d, GRAY, sc, 0); }
         }
     }
+    rect(0, H - ft, W, ft, PANEL);
+    char st[200];
+    snprintf(st, sizeof st, in_root ? "X:Open  START:Rescan" :
+        "X:Open O:Back SQ:Select TRI:Menu L1/R1:Page START:Devices   [%d/%d] Sort:%s Clip:%d",
+        nent ? cur + 1 : 0, nent, sortname[sortmode], nclip);
+    text(m, H - ft + (ft - 8 * sc) / 2, st, GRAY, sc, (W - 2 * m) / cw);
 
-    scan_directory();
-    draw_screen();
+    int bx, by;
+    if (pop == P_MENU) {
+        box(28 * cw, (M_COUNT + 2) * rh, &bx, &by);
+        text(bx + cw, by + 4, "Options", BLUE, sc, 0);
+        for (int i = 0; i < M_COUNT; i++) {
+            int y = by + (i + 1) * rh + 4;
+            if (i == mcur) rect(bx + 2, y - 3, 28 * cw - 4, rh, BLUE);
+            text(bx + cw, y, mlabel(i), WHITE, sc, 26);
+        }
+    } else if (pop == P_MSG) {
+        int cols = (int)strlen(msgtext) + 4; if (cols > (W - 40) / cw) cols = (W - 40) / cw;
+        box(cols * cw, 4 * rh, &bx, &by);
+        text(bx + cw, by + rh / 2, msgtext, WHITE, sc, cols - 2);
+        text(bx + cw, by + 2 * rh + 8, "Press X to close", GRAY, sc, 0);
+    } else if (pop == P_DEL) {
+        box(40 * cw, 4 * rh, &bx, &by);
+        char t[80]; snprintf(t, sizeof t, "Delete %d item(s)? This cannot be undone.", nt);
+        text(bx + cw, by + rh / 2, t, RED, sc, 38);
+        text(bx + cw, by + 2 * rh + 8, "X: Yes, delete     O: No", WHITE, sc, 0);
+    }
+}
 
+/* ---------- input ---------- */
+static int running = 1;
+static void sys_cb(u64 status, u64 param, void *ud) {
+    (void)param; (void)ud;
+    if (status == SYSUTIL_EXIT_GAME) running = 0;
+}
+
+static void on_press(u32 p) {
+    dirty = 1;
+    if (pop == P_MSG) { if (p & (B_X | B_O)) pop = P_NONE; return; }
+    if (pop == P_DEL) { if (p & B_X) { pop = P_NONE; do_delete(); } else if (p & B_O) pop = P_NONE; return; }
+    if (pop == P_MENU) {
+        if ((p & B_UP) && mcur > 0) mcur--;
+        if ((p & B_DN) && mcur < M_COUNT - 1) mcur++;
+        if (p & B_X) run_menu(mcur);
+        if (p & (B_O | B_TR)) pop = P_NONE;
+        return;
+    }
+    int page = 10;
+    if ((p & B_UP) && cur > 0) cur--;
+    if ((p & B_DN) && cur < nent - 1) cur++;
+    if ((p & B_L1)) cur = cur - page < 0 ? 0 : cur - page;
+    if ((p & B_R1)) cur = cur + page >= nent ? (nent ? nent - 1 : 0) : cur + page;
+    if ((p & B_X) && nent) {
+        Ent *e = &ents[cur];
+        if (e->dir) enter(e->path);
+        else { char s[32]; fmt_size(e->size, s); msg("%s  (%s)  - viewers are not in this build yet", e->name, s); }
+    }
+    if ((p & B_O) && !in_root) go_up();
+    if ((p & B_SQ) && !in_root && nent) { ents[cur].sel ^= 1; if (cur < nent - 1) cur++; }
+    if ((p & B_TR) && !in_root) { pop = P_MENU; mcur = 0; }
+    if (p & B_ST) { scan_root(); cur = 0; scroll_ = 0; }
+}
+
+int main(void) {
+    iobuf = (u8 *)malloc(IOBUF);
+    init_video();
+    ioPadInit(7);
+    sysUtilRegisterCallback(0, sys_cb, NULL);
+    scan_root();
+    u32 prev = 0; int hold = 0, frame = 0;
     while (running) {
-        memset(&pad, 0, sizeof(pad));
-
-        if (ioPadGetData(0, &pad) == 0 && pad.len > 0) {
-
-            /* UP */
-            if (pad.BTN_UP) {
-                if (selected > 0)
-                    selected--;
-                draw_screen();
-            }
-
-            /* DOWN */
-            if (pad.BTN_DOWN) {
-                if (selected < file_count - 1)
-                    selected++;
-                draw_screen();
-            }
-
-            /* CROSS: Open */
-            if (pad.BTN_CROSS) {
-                open_selected();
-                draw_screen();
-            }
-
-            /* CIRCLE: Back */
-            if (pad.BTN_CIRCLE) {
-                go_back();
-                draw_screen();
-            }
-
-            /* L1: Previous storage */
-            if (pad.BTN_L1) {
-                change_storage(-1);
-                draw_screen();
-            }
-
-            /* R1: Next storage */
-            if (pad.BTN_R1) {
-                change_storage(1);
-                draw_screen();
-            }
-
-            /* START: Exit */
-            if (pad.BTN_START) {
-                running = 0;
-            }
-        }
-
-        usleep(50000);
+        sysUtilCheckCallback();
+        u32 m = read_pad(), pr = m & ~prev;
+        if (m & (B_UP | B_DN)) { hold++; if (hold > 20 && hold % 3 == 0) pr |= (m & (B_UP | B_DN)); } else hold = 0;
+        prev = m;
+        if (pr) on_press(pr);
+        if (in_root && pop == P_NONE && ++frame % 120 == 0) scan_root(); /* hot-plug refresh */
+        if (dirty) { render(); present(); dirty = 0; }
+        usleep(16000);
     }
-
     ioPadEnd();
-
-    clear_screen();
-    printf("USB File Manager closed.\n");
-
     return 0;
 }
