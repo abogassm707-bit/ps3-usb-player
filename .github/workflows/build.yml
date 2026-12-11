@@ -1,4 +1,4 @@
-name: Build PKG
+name: Build PKG 2
 
 on:
   push:
@@ -15,60 +15,69 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Show environment
+        run: |
+          echo "PS3DEV=$PS3DEV"
+          echo "PSL1GHT=$PSL1GHT"
+          echo "PORTLIBS=$PORTLIBS"
+          ls -la
+          ls -la source
+
+      - name: Libraries (zlib, libpng, libjpeg)
+        run: |
+          set +e
+          export PS3DEV=${PS3DEV:-/usr/local/ps3dev}
+          export PSL1GHT=${PSL1GHT:-$PS3DEV}
+          export PORTLIBS=${PORTLIBS:-$PS3DEV/portlibs/ppu}
+          export PATH="$PATH:$PS3DEV/bin:$PS3DEV/ppu/bin:$PS3DEV/spu/bin:$PSL1GHT/host/bin:$PORTLIBS/bin"
+          if [ -f "$PORTLIBS/include/png.h" ] && [ -f "$PORTLIBS/include/jpeglib.h" ]; then
+            echo "libpng and libjpeg already present"
+            exit 0
+          fi
+          if command -v apk >/dev/null 2>&1; then
+            apk add --no-cache git wget curl make patch bash build-base autoconf automake libtool pkgconf python3 xz bzip2
+          elif command -v apt-get >/dev/null 2>&1; then
+            apt-get update
+            apt-get install -y git wget curl make patch bash build-essential autoconf automake libtool pkg-config python3 xz-utils bzip2
+          fi
+          rm -rf /tmp/ps3libraries
+          git clone --depth 1 https://github.com/ps3dev/ps3libraries.git /tmp/ps3libraries
+          mkdir -p /tmp/ps3libraries/build
+          cd /tmp/ps3libraries/build
+          ls ../scripts
+          for s in ../scripts/*zlib*.sh ../scripts/*png*.sh ../scripts/*jpeg*.sh; do
+            if [ -f "$s" ]; then
+              echo "=== $s"
+              bash "$s" || echo "FAILED: $s"
+            fi
+          done
+          ls "$PORTLIBS/include" | head -50
+          test -f "$PORTLIBS/include/png.h" && test -f "$PORTLIBS/include/jpeglib.h"
+
       - name: Build
         run: |
           set -e
+          export PS3DEV=${PS3DEV:-/usr/local/ps3dev}
+          export PSL1GHT=${PSL1GHT:-$PS3DEV}
+          export PORTLIBS=${PORTLIBS:-$PS3DEV/portlibs/ppu}
           export PATH="$PATH:$PS3DEV/bin:$PS3DEV/ppu/bin:$PS3DEV/spu/bin:$PSL1GHT/host/bin"
-
-          ls -la
-          C_FILES=$(find . -maxdepth 3 -name "*.c" ! -path "./build/*" | tr '\n' ' ')
-          echo "Found C files: $C_FILES"
-
-          if [ -z "$C_FILES" ]; then
-            echo "Error: No .c source files found in repository!"
-            exit 1
-          fi
-
-          if ! grep -rnE "int[[:space:]]+main[[:space:]]*\(" . --exclude-dir=.git --exclude-dir=build >/dev/null 2>&1; then
-            echo "Error: 'main' function not found in any .c file!"
-            exit 1
-          fi
-
-          CFLAGS_EXTRA="-ffunction-sections -fdata-sections"
-          INC_FLAGS="-I./source -I$PORTLIBS/include -I$PSL1GHT/ppu/include -I$PS3DEV/ppu/include"
-          LIB_DIRS="-L$PORTLIBS/lib -L$PSL1GHT/ppu/lib -L$PS3DEV/ppu/lib"
-          LIBS="-laudio -lio -lsysutil -lsysmodule -lrt -llv2 -lgcm_sys -lrsx -lsysfs -lnet -lnetctl -lm"
-
-          ppu-gcc -O2 -Wall -mcpu=cell $CFLAGS_EXTRA $INC_FLAGS $C_FILES $LIB_DIRS $LIBS -Wl,--gc-sections -o app.elf
-
+          M="-mhard-float -fmodulo-sched -ffunction-sections -fdata-sections"
+          I="-I$PORTLIBS/include -I$PSL1GHT/ppu/include -I$PS3DEV/ppu/include"
+          L="-L$PORTLIBS/lib -L$PSL1GHT/ppu/lib -L$PS3DEV/ppu/lib"
+          LIBS="-lrsx -lgcm_sys -lio -lsysutil -lsysmodule -lrt -llv2 -ljpeg -lpng -lz -lm"
+          ppu-gcc -O2 -Wall -mcpu=cell $M $I source/main.c $L $LIBS -Wl,--gc-sections -o app.elf
           rm -rf build
           mkdir -p build/pkg/USRDIR
-
-          if command -v sprxlinker >/dev/null 2>&1; then
-            sprxlinker app.elf || true
-          fi
-
-          CID="UP0001-USBFM0001_00-0000000000000000"
-          make_self_npdrm app.elf build/pkg/USRDIR/EBOOT.BIN "$CID"
-
-          if [ -f "ICON0.PNG" ]; then
-            cp ICON0.PNG build/pkg/ICON0.PNG
-          elif [ -f "pkg/ICON0.PNG" ]; then
-            cp pkg/ICON0.PNG build/pkg/ICON0.PNG
-          fi
-
-          SFO_XML=$(find "$PS3DEV" "$PSL1GHT" -name "sfo.xml" 2>/dev/null | head -n 1)
-          if [ -z "$SFO_XML" ]; then
-            echo "Error: sfo.xml not found"
-            exit 1
-          fi
-
-          sfo.py --title "USB File Manager" --appid USBFM0001 -f "$SFO_XML" build/pkg/PARAM.SFO
-          pkg.py --contentid "$CID" build/pkg/ build/usb_file_manager.pkg
+          sprxlinker app.elf
+          CID=UP0001-USBFM0001_00-0000000000000000
+          make_self_npdrm app.elf build/pkg/USRDIR/EBOOT.BIN $CID
+          cp ICON0.PNG build/pkg/ICON0.PNG || true
+          SFO=$(find $PS3DEV $PSL1GHT -name sfo.xml | head -n 1)
+          sfo.py --title "USB File Manager" --appid USBFM0001 -f "$SFO" build/pkg/PARAM.SFO
+          pkg.py --contentid $CID build/pkg/ build/usb_file_manager.pkg
+          ls -la build
 
       - uses: actions/upload-artifact@v4
         with:
-          name: USB-File-Manager-Official
-          path: |
-            build/*.pkg
-            build/pkg/USRDIR/EBOOT.BIN
+          name: USB File Manager PKG
+          path: build/usb_file_manager.pkg
