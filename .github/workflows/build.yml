@@ -64,7 +64,7 @@ jobs:
           M="-mhard-float -fmodulo-sched -ffunction-sections -fdata-sections"
           I="-I$PORTLIBS/include -I$PSL1GHT/ppu/include -I$PS3DEV/ppu/include"
           L="-L$PORTLIBS/lib -L$PSL1GHT/ppu/lib -L$PS3DEV/ppu/lib"
-          LIBS="-lrsx -lgcm_sys -lio -lsysutil -lsysmodule -lrt -llv2 -ljpeg -lpng -lz -lm"
+          LIBS="-lrsx -lgcm_sys -lio -lsysfs -lsysutil -lsysmodule -lrt -llv2 -ljpeg -lpng -lz -lm"
           ppu-gcc -O2 -Wall -mcpu=cell $M $I source/main.c $L $LIBS -Wl,--gc-sections -o app.elf
           rm -rf build
           mkdir -p build/pkg/USRDIR
