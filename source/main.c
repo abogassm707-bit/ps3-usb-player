@@ -1,4 +1,5 @@
-/* USB File Manager - PS3 (PSL1GHT) - Base Release: file browser + file operations + type filter */
+/* USB File Manager - PS3 (PSL1GHT) - Phase 2: file browser + file operations + image viewer (JPG/PNG) + type filter
+ * UNTESTED on real hardware. See README. */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -15,6 +16,9 @@
 #include <rsx/rsx.h>
 #include <io/pad.h>
 #include <sys/file.h>
+#include <setjmp.h>
+#include <jpeglib.h>
+#include <png.h>
 #include "font8x8.h"
 
 #define CB_SIZE   0x100000
@@ -35,32 +39,66 @@ static u32 *buf[2], *shadow;
 static u32 off[2];
 static int cb = 0, W, H;
 
-static void init_video(void) {
+static void logmsg(const char *f, ...) {
+    static const char *paths[2] = { "/dev_usb000/usbfm_log.txt", "/dev_hdd0/tmp/usbfm_log.txt" };
+    for (int i = 0; i < 2; i++) {
+        FILE *fp = fopen(paths[i], "a");
+        if (!fp) continue;
+        va_list a; va_start(a, f); vfprintf(fp, f, a); va_end(a);
+        fputc('\n', fp); fclose(fp);
+    }
+}
+
+static int init_video(void) {
+    int r;
+    logmsg("== USB File Manager start ==");
     void *host = memalign(1024 * 1024, HOST_SIZE);
-    rsxInit(&ctx, CB_SIZE, HOST_SIZE, host);
-    videoState vs; videoGetState(0, 0, &vs);
-    videoResolution vr; videoGetResolution(vs.displayMode.resolution, &vr);
+    logmsg("host=%p", host);
+    if (!host) return -1;
+    r = rsxInit(&ctx, CB_SIZE, HOST_SIZE, host);
+    logmsg("rsxInit=%d ctx=%p", r, (void *)ctx);
+    if (!ctx) return -2;
+    videoState vs; memset(&vs, 0, sizeof vs);
+    r = videoGetState(0, 0, &vs);
+    logmsg("videoGetState=%d state=%d res=%d aspect=%d", r, (int)vs.state, (int)vs.displayMode.resolution, (int)vs.displayMode.aspect);
+    videoResolution vr; memset(&vr, 0, sizeof vr);
+    r = videoGetResolution(vs.displayMode.resolution, &vr);
+    logmsg("videoGetResolution=%d %dx%d", r, (int)vr.width, (int)vr.height);
+    if (r != 0 || vr.width < 100 || vr.height < 100) return -3;
     W = vr.width; H = vr.height;
     videoConfiguration vc; memset(&vc, 0, sizeof vc);
     vc.resolution = vs.displayMode.resolution;
     vc.format = VIDEO_BUFFER_FORMAT_XRGB;
     vc.pitch = W * 4;
     vc.aspect = vs.displayMode.aspect;
-    videoConfigure(0, &vc, NULL, 0);
+    r = videoConfigure(0, &vc, NULL, 0);
+    logmsg("videoConfigure=%d", r);
+    r = videoGetState(0, 0, &vs);
+    logmsg("videoGetState(after)=%d state=%d", r, (int)vs.state);
     gcmSetFlipMode(GCM_FLIP_VSYNC);
     for (int i = 0; i < 2; i++) {
         buf[i] = (u32 *)rsxMemalign(64, W * H * 4);
-        gcmAddressToOffset(buf[i], &off[i]);
-        gcmSetDisplayBuffer(i, off[i], W * 4, W, H);
+        logmsg("buf[%d]=%p", i, (void *)buf[i]);
+        if (!buf[i]) return -4;
+        r = gcmAddressToOffset(buf[i], &off[i]);
+        logmsg("gcmAddressToOffset=%d off=%u", r, (unsigned)off[i]);
+        r = gcmSetDisplayBuffer(i, off[i], W * 4, W, H);
+        logmsg("gcmSetDisplayBuffer=%d", r);
     }
     gcmResetFlipStatus();
-    shadow = (u32 *)malloc(W * H * 4);
+    shadow = (u32 *)malloc((size_t)W * H * 4);
+    logmsg("shadow=%p", (void *)shadow);
+    if (!shadow) return -5;
+    logmsg("video init OK");
+    return 0;
 }
 
-static int first_flip = 1;
+static int first_flip = 1, present_n = 0;
 static void present(void) {
     if (!first_flip) {
-        while (gcmGetFlipStatus() != 0) usleep(200);
+        int t = 0;
+        while (gcmGetFlipStatus() != 0 && t < 5000) { usleep(200); t++; }
+        if (t >= 5000) logmsg("flip wait TIMEOUT");
     }
     first_flip = 0;
     gcmResetFlipStatus();
@@ -69,6 +107,8 @@ static void present(void) {
     rsxFlushBuffer(ctx);
     gcmSetWaitFlip(ctx);
     cb ^= 1;
+    if (present_n < 3) logmsg("present #%d done", present_n);
+    present_n++;
 }
 
 /* ---------- drawing ---------- */
@@ -130,6 +170,7 @@ static void fmt_size(u64 v, char *o) {
     else if (v >= 1024) sprintf(o, "%.1f KB", (double)v / 1024);
     else sprintf(o, "%u B", (unsigned)v);
 }
+
 
 /* ---------- file types ---------- */
 static const char *const IMG_EXT[] = { ".jpg", ".jpeg", ".png", NULL };
@@ -496,6 +537,137 @@ static void render(void) {
     }
 }
 
+/* ---------- image viewer ---------- */
+static u32 *vimg;
+static int vw, vh, viewer, vzoom, panx, pany, vcenter;
+
+struct jerr { struct jpeg_error_mgr pub; jmp_buf jb; };
+static void jerr_exit(j_common_ptr c) { longjmp(((struct jerr *)c->err)->jb, 1); }
+
+static u32 *load_jpeg(const char *p, int *ow, int *oh) {
+    FILE *f = fopen(p, "rb");
+    if (!f) return NULL;
+    struct jpeg_decompress_struct ci;
+    struct jerr je;
+    u32 *volatile out = NULL;
+    unsigned char *volatile row = NULL;
+    ci.err = jpeg_std_error(&je.pub);
+    je.pub.error_exit = jerr_exit;
+    if (setjmp(je.jb)) {
+        jpeg_destroy_decompress(&ci); fclose(f);
+        free(out); free(row);
+        return NULL;
+    }
+    jpeg_create_decompress(&ci);
+    jpeg_stdio_src(&ci, f);
+    jpeg_read_header(&ci, TRUE);
+    ci.out_color_space = JCS_RGB;
+    int sd = 1;
+    while (sd < 8 && (ci.image_width / sd > 2400 || ci.image_height / sd > 2400)) sd *= 2;
+    ci.scale_num = 1; ci.scale_denom = sd;
+    jpeg_start_decompress(&ci);
+    int w = ci.output_width, h = ci.output_height;
+    out = (u32 *)malloc((size_t)w * h * 4);
+    row = (unsigned char *)malloc((size_t)w * 3);
+    if (!out || !row) longjmp(je.jb, 1);
+    while ((int)ci.output_scanline < h) {
+        unsigned char *rp = row;
+        int y = ci.output_scanline;
+        jpeg_read_scanlines(&ci, &rp, 1);
+        u32 *d = out + (size_t)y * w;
+        for (int i = 0; i < w; i++) d[i] = ((u32)row[3 * i] << 16) | ((u32)row[3 * i + 1] << 8) | row[3 * i + 2];
+    }
+    jpeg_finish_decompress(&ci);
+    jpeg_destroy_decompress(&ci);
+    fclose(f); free(row);
+    *ow = w; *oh = h;
+    return out;
+}
+
+static u32 *load_png(const char *p, int *ow, int *oh) {
+    png_image im;
+    memset(&im, 0, sizeof im);
+    im.version = PNG_IMAGE_VERSION;
+    if (!png_image_begin_read_from_file(&im, p)) return NULL;
+    if ((u64)im.width * im.height > 20000000ULL) { png_image_free(&im); return NULL; }
+    im.format = PNG_FORMAT_ARGB;
+    u32 *buf = (u32 *)malloc(PNG_IMAGE_SIZE(im));
+    if (!buf) { png_image_free(&im); return NULL; }
+    if (!png_image_finish_read(&im, NULL, buf, 0, NULL)) { free(buf); png_image_free(&im); return NULL; }
+    size_t n = (size_t)im.width * im.height;
+    for (size_t i = 0; i < n; i++) buf[i] &= 0x00FFFFFF;
+    *ow = im.width; *oh = im.height;
+    return buf;
+}
+
+static int open_image(int idx) {
+    Ent *e = &ents[idx];
+    rect(W / 2 - 150, H / 2 - 20, 300, 40, PANEL);
+    text(W / 2 - 130, H / 2 - 8, "Loading image...", WHITE, 2, 0);
+    present();
+    u32 *im = NULL; int w = 0, h = 0;
+    const char *d = strrchr(e->name, '.');
+    if (d && !strcasecmp(d, ".png")) im = load_png(e->path, &w, &h);
+    else im = load_jpeg(e->path, &w, &h);
+    if (!im) { msg("Cannot open image (corrupt, unsupported or too large)"); return -1; }
+    free(vimg);
+    vimg = im; vw = w; vh = h; viewer = 1; vzoom = 0; vcenter = 1; cur = idx; dirty = 1;
+    return 0;
+}
+
+static void step_image(int dir) {
+    for (int j = cur + dir; j >= 0 && j < nent; j += dir)
+        if (!ents[j].dir && ext_in(ents[j].name, IMG_EXT)) { if (open_image(j) != 0) { viewer = 0; free(vimg); vimg = NULL; } return; }
+}
+
+static void render_view(void) {
+    rect(0, 0, W, H, 0x000000);
+    float s = vzoom == 0 ? ((float)W / vw < (float)H / vh ? (float)W / vw : (float)H / vh) : (vzoom == 1 ? 1.0f : 2.0f);
+    int dw = (int)(vw * s), dh = (int)(vh * s);
+    if (vcenter) { panx = dw > W ? (dw - W) / 2 : 0; pany = dh > H ? (dh - H) / 2 : 0; vcenter = 0; }
+    if (panx > dw - W) panx = dw - W;
+    if (pany > dh - H) pany = dh - H;
+    if (panx < 0) panx = 0;
+    if (pany < 0) pany = 0;
+    int ox = dw <= W ? (W - dw) / 2 : -panx, oy = dh <= H ? (H - dh) / 2 : -pany;
+    int x0 = ox < 0 ? 0 : ox, x1 = ox + dw > W ? W : ox + dw;
+    int y0 = oy < 0 ? 0 : oy, y1 = oy + dh > H ? H : oy + dh;
+    long inv = (long)(65536.0f / s);
+    for (int y = y0; y < y1; y++) {
+        int sy = (int)(((long)(y - oy) * inv) >> 16);
+        if (sy >= vh) sy = vh - 1;
+        const u32 *srow = vimg + (size_t)sy * vw;
+        u32 *drow = shadow + (size_t)y * W;
+        for (int x = x0; x < x1; x++) {
+            int sx = (int)(((long)(x - ox) * inv) >> 16);
+            if (sx >= vw) sx = vw - 1;
+            drow[x] = srow[sx];
+        }
+    }
+    int sc = H >= 720 ? 2 : 1, cw = 8 * sc, bh = 20 * sc;
+    rect(0, 0, W, bh, PANEL);
+    char t[300], sz[32];
+    fmt_size(ents[cur].size, sz);
+    snprintf(t, sizeof t, "%s  %dx%d  %s  [%d%%]", ents[cur].name, vw, vh, sz, (int)(s * 100));
+    text(8 * sc, (bh - 8 * sc) / 2, t, WHITE, sc, W / cw - 2);
+    rect(0, H - bh, W, bh, PANEL);
+    text(8 * sc, H - bh + (bh - 8 * sc) / 2, "O:Back  L1/R1:Prev/Next  X:Zoom  Arrows:Move", GRAY, sc, W / cw - 2);
+}
+
+static void view_press(u32 p) {
+    dirty = 1;
+    if (p & B_O) { viewer = 0; free(vimg); vimg = NULL; return; }
+    if (p & B_L1) step_image(-1);
+    else if (p & B_R1) step_image(1);
+    else if (p & B_X) { vzoom = (vzoom + 1) % 3; vcenter = 1; }
+    if (vzoom > 0) {
+        if (p & B_UP) pany -= 120;
+        if (p & B_DN) pany += 120;
+        if (p & B_LF) panx -= 120;
+        if (p & B_RT) panx += 120;
+    }
+}
+
 /* ---------- input ---------- */
 static int running = 1;
 static void sys_cb(u64 status, u64 param, void *ud) {
@@ -505,6 +677,7 @@ static void sys_cb(u64 status, u64 param, void *ud) {
 
 static void on_press(u32 p) {
     dirty = 1;
+    if (viewer) { view_press(p); return; }
     if (pop == P_MSG) { if (p & (B_X | B_O)) pop = P_NONE; return; }
     if (pop == P_DEL) { if (p & B_X) { pop = P_NONE; do_delete(); } else if (p & B_O) pop = P_NONE; return; }
     if (pop == P_MENU) {
@@ -522,7 +695,8 @@ static void on_press(u32 p) {
     if ((p & B_X) && nent) {
         Ent *e = &ents[cur];
         if (e->dir) enter(e->path);
-        else { char s[32]; fmt_size(e->size, s); msg("%s  (%s)", e->name, s); }
+        else if (ext_in(e->name, IMG_EXT)) open_image(cur);
+        else { char s[32]; fmt_size(e->size, s); msg("%s  (%s)  - video/music players are not in this build yet", e->name, s); }
     }
     if ((p & B_O) && !in_root) go_up();
     if ((p & B_SQ) && !in_root && nent) { ents[cur].sel ^= 1; if (cur < nent - 1) cur++; }
@@ -532,8 +706,10 @@ static void on_press(u32 p) {
 
 int main(void) {
     iobuf = (u8 *)malloc(IOBUF);
-    init_video();
+    int vr_ = init_video();
+    if (vr_ != 0) { logmsg("init_video FAILED: %d", vr_); return 1; }
     ioPadInit(7);
+    logmsg("ioPadInit done, entering main loop");
     sysUtilRegisterCallback(0, sys_cb, NULL);
     scan_root();
     u32 prev = 0; int hold = 0, frame = 0;
@@ -543,8 +719,8 @@ int main(void) {
         if (m & (B_UP | B_DN | B_LF | B_RT)) { hold++; if (hold > 20 && hold % 3 == 0) pr |= (m & (B_UP | B_DN | B_LF | B_RT)); } else hold = 0;
         prev = m;
         if (pr) on_press(pr);
-        if (in_root && pop == P_NONE && ++frame % 120 == 0) scan_root(); /* hot-plug refresh */
-        if (dirty) { render(); present(); dirty = 0; }
+        if (!viewer && in_root && pop == P_NONE && ++frame % 120 == 0) scan_root(); /* hot-plug refresh */
+        if (dirty) { if (viewer) render_view(); else render(); present(); dirty = 0; }
         usleep(16000);
     }
     ioPadEnd();
