@@ -585,19 +585,49 @@ static u32 *load_jpeg(const char *p, int *ow, int *oh) {
 }
 
 static u32 *load_png(const char *p, int *ow, int *oh) {
-    png_image im;
-    memset(&im, 0, sizeof im);
-    im.version = PNG_IMAGE_VERSION;
-    if (!png_image_begin_read_from_file(&im, p)) return NULL;
-    if ((u64)im.width * im.height > 20000000ULL) { png_image_free(&im); return NULL; }
-    im.format = PNG_FORMAT_ARGB;
-    u32 *buf = (u32 *)malloc(PNG_IMAGE_SIZE(im));
-    if (!buf) { png_image_free(&im); return NULL; }
-    if (!png_image_finish_read(&im, NULL, buf, 0, NULL)) { free(buf); png_image_free(&im); return NULL; }
-    size_t n = (size_t)im.width * im.height;
-    for (size_t i = 0; i < n; i++) buf[i] &= 0x00FFFFFF;
-    *ow = im.width; *oh = im.height;
-    return buf;
+    /* classic libpng API: works with libpng 1.2 / 1.5 / 1.6 */
+    FILE *f = fopen(p, "rb");
+    if (!f) return NULL;
+    unsigned char sig[8];
+    if (fread(sig, 1, 8, f) != 8 || png_sig_cmp(sig, 0, 8)) { fclose(f); return NULL; }
+    png_structp png = png_create_read_struct(PNG_LIBPNG_VER_STRING, NULL, NULL, NULL);
+    png_infop info = png ? png_create_info_struct(png) : NULL;
+    if (!png || !info) { if (png) png_destroy_read_struct(&png, NULL, NULL); fclose(f); return NULL; }
+    u32 *volatile out = NULL;
+    png_bytep *volatile rows = NULL;
+    if (setjmp(png_jmpbuf(png))) {
+        png_destroy_read_struct(&png, &info, NULL);
+        fclose(f); free(out); free(rows);
+        return NULL;
+    }
+    png_init_io(png, f);
+    png_set_sig_bytes(png, 8);
+    png_read_info(png, info);
+    png_uint_32 w = 0, h = 0;
+    int depth = 0, ctype = 0;
+    png_get_IHDR(png, info, &w, &h, &depth, &ctype, NULL, NULL, NULL);
+    if (w == 0 || h == 0 || (u64)w * h > 12000000ULL) longjmp(png_jmpbuf(png), 1);
+    if (depth == 16) png_set_strip_16(png);
+    if (ctype == PNG_COLOR_TYPE_PALETTE) png_set_palette_to_rgb(png);
+    if (ctype == PNG_COLOR_TYPE_GRAY && depth < 8) png_set_expand_gray_1_2_4_to_8(png);
+    if (png_get_valid(png, info, PNG_INFO_tRNS)) png_set_tRNS_to_alpha(png);
+    if (ctype == PNG_COLOR_TYPE_GRAY || ctype == PNG_COLOR_TYPE_GRAY_ALPHA) png_set_gray_to_rgb(png);
+    png_set_filler(png, 0xFF, PNG_FILLER_AFTER);   /* output bytes: R G B A */
+    png_set_interlace_handling(png);
+    png_read_update_info(png, info);
+    out = (u32 *)malloc((size_t)w * h * 4);
+    rows = (png_bytep *)malloc(sizeof(png_bytep) * h);
+    if (!out || !rows) longjmp(png_jmpbuf(png), 1);
+    for (png_uint_32 y = 0; y < h; y++) rows[y] = (png_bytep)out + (size_t)y * w * 4;
+    png_read_image(png, rows);
+    png_destroy_read_struct(&png, &info, NULL);
+    fclose(f); free(rows);
+    unsigned char *bp = (unsigned char *)out;
+    size_t n = (size_t)w * h;
+    for (size_t i = 0; i < n; i++)
+        out[i] = ((u32)bp[4 * i] << 16) | ((u32)bp[4 * i + 1] << 8) | bp[4 * i + 2];
+    *ow = (int)w; *oh = (int)h;
+    return out;
 }
 
 static int open_image(int idx) {
@@ -726,3 +756,4 @@ int main(void) {
     ioPadEnd();
     return 0;
 }
+ 
